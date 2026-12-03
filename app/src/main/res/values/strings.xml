@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Bizzare Launcher</string>
+    <string name="accessibility_service_label">Bizzare Launcher Auto Switcher</string>
+    <string name="accessibility_service_description">Mengizinkan Bizzare Launcher berpindah antar aplikasi pilihan secara otomatis dalam sistem Full Cycle Rotation (Putaran 1 &amp; Putaran 2) tanpa root dan tanpa menutup paksa aplikasi sebelumnya.</string>
+</resources>
