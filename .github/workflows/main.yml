@@ -1,0 +1,76 @@
+name: build-armv7
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch / tag / commit dari EmmyLuaLs/emmylua-analyzer-rust"
+        default: "main"
+        required: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - armv7-unknown-linux-gnueabihf   # glibc (Raspberry Pi OS, Debian, Ubuntu armhf)
+          - armv7-unknown-linux-musleabihf  # musl / statis (Alpine, OpenWrt, dll.)
+
+    steps:
+      - name: Checkout source EmmyLua
+        uses: actions/checkout@v4
+        with:
+          repository: EmmyLuaLs/emmylua-analyzer-rust
+          ref: ${{ github.event.inputs.ref || 'main' }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-
+
+      - name: Build
+        run: |
+          cross build --release --target ${{ matrix.target }} \
+            -p emmylua_ls \
+            -p emmylua_formatter \
+            -p emmylua_check \
+            -p emmylua_doc_cli
+
+      - name: Package
+        run: |
+          OUT=target/${{ matrix.target }}/release
+          mkdir -p dist
+          for bin in emmylua_ls luafmt emmylua_check emmylua_doc_cli; do
+            if [ -f "$OUT/$bin" ]; then
+              cp "$OUT/$bin" dist/
+            else
+              echo "::warning::binary $bin tidak ditemukan"
+            fi
+          done
+          file dist/* || true
+          tar -czf emmylua-${{ matrix.target }}.tar.gz -C dist .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: emmylua-${{ matrix.target }}
+          path: emmylua-${{ matrix.target }}.tar.gz
+          
