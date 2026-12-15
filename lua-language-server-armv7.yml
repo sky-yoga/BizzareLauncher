@@ -1,0 +1,205 @@
+name: Build lua-language-server (Linux armv7)
+
+# Membuild rilis STABIL terbaru LuaLS/lua-language-server untuk Linux ARMv7
+# hard-float (armhf, glibc). Cross-compile di runner x86_64 memakai GCC
+# arm-linux-gnueabihf (tanpa emulasi, jadi cepat), lalu biner diuji singkat di
+# QEMU dan dipaketkan dengan susunan yang sama seperti asset resmi upstream.
+#
+# Simpan sebagai: .github/workflows/lua-language-server-armv7.yml
+# Jalankan: tab Actions -> pilih workflow ini -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Tag upstream, mis. 3.19.4 (kosongkan = rilis stabil terbaru)"
+        required: false
+        default: ""
+      publish:
+        description: "Publikasikan hasilnya ke GitHub Releases"
+        type: boolean
+        default: true
+  schedule:
+    # Tiap Senin; build hanya jika versi baru belum ada di Releases repo ini.
+    # Hapus blok schedule ini jika tidak ingin otomatis.
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lua-language-server-armv7
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: LuaLS/lua-language-server
+  TARGET: linux-armv7
+
+jobs:
+  check:
+    name: Tentukan versi
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_VERSION:-}"
+          if [ -z "$TAG" ]; then
+            # /releases/latest = rilis terbaru yang bukan pre-release dan bukan draft
+            TAG="$(gh api "repos/${UPSTREAM}/releases/latest" --jq .tag_name)"
+          fi
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Format tag tidak valid: $TAG"; exit 1; }
+          git ls-remote --exit-code --tags "https://github.com/${UPSTREAM}" "refs/tags/${TAG}" >/dev/null \
+            || { echo "::error::Tag $TAG tidak ada di ${UPSTREAM}"; exit 1; }
+
+          BUILD=true
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] \
+             && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            BUILD=false
+            echo "Rilis $TAG sudah ada di repo ini, build dilewati."
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Versi upstream: $TAG (build=$BUILD)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build armv7
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    # 22.04: glibc-nya lebih lama dari 24.04, sehingga biner jalan di lebih banyak distro.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Pasang toolchain cross armhf dan QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user-static
+
+      - name: Ambil source beserta submodule
+        run: |
+          git clone --quiet --depth 1 --branch "$TAG" \
+            --recurse-submodules --shallow-submodules --jobs 4 \
+            "https://github.com/${UPSTREAM}" src
+
+      - name: Build luamake (alat build, native x86_64)
+        working-directory: src/3rd/luamake
+        run: ./compile/build.sh
+
+      - name: Cross-compile ke ARMv7
+        working-directory: src
+        run: |
+          set -euo pipefail
+
+          # Wrapper compiler. -D_FILE_OFFSET_BITS=64 wajib di target 32-bit: tanpa ini
+          # readdir()/stat() memakai inode 32-bit dan gagal (EOVERFLOW) di filesystem
+          # dengan nomor inode 64-bit (mis. NFS, XFS, btrfs).
+          cat > "$RUNNER_TEMP/gcc-armv7.sh" <<'EOF'
+          #!/bin/sh
+          exec arm-linux-gnueabihf-gcc -D_FILE_OFFSET_BITS=64 "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/gcc-armv7.sh"
+
+          # Upstream tidak menguji ARM 32-bit: jangan biarkan warning baru menggagalkan build.
+          sed -i 's/-Wall -Werror/-Wall/g' make/code_format.lua || true
+
+          # -notest: tes bawaan menjalankan biner hasil build, yang tidak bisa jalan di x86_64.
+          3rd/luamake/luamake -notest \
+            -cc "$RUNNER_TEMP/gcc-armv7.sh" \
+            -ar arm-linux-gnueabihf-ar
+
+      - name: Verifikasi biner
+        working-directory: src
+        run: |
+          set -euo pipefail
+          file bin/lua-language-server
+          file bin/lua-language-server | grep -Eq 'ELF 32-bit.*ARM.*EABI5'
+          readelf -d bin/lua-language-server | grep NEEDED
+          echo "GLIBC_MAX=$(readelf -V bin/lua-language-server | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)" >> "$GITHUB_ENV"
+
+      - name: Smoke test di QEMU
+        working-directory: src
+        run: |
+          set -euo pipefail
+          VER="$(qemu-arm-static -L /usr/arm-linux-gnueabihf bin/lua-language-server --version)"
+          echo "--version -> $VER"
+          grep -qF "${TAG#v}" <<<"$VER"
+
+      - name: Uji analisis kode di QEMU (informasional)
+        continue-on-error: true
+        working-directory: src
+        run: |
+          mkdir -p "$RUNNER_TEMP/proj"
+          printf 'local x = 1\nprint(undefined_var)\nreturn x\n' > "$RUNNER_TEMP/proj/a.lua"
+          # --check_worker = mode in-process. --check biasa memanggil proses anak
+          # (armhf) yang butuh binfmt_misc, sedangkan di sini hanya QEMU user-mode.
+          qemu-arm-static -L /usr/arm-linux-gnueabihf bin/lua-language-server \
+            --check_worker="$RUNNER_TEMP/proj" --thread_id 1 \
+            --logpath="$RUNNER_TEMP/lls-log" --metapath="$RUNNER_TEMP/lls-meta" \
+            > "$RUNNER_TEMP/check.out" 2>&1 || true
+          cat "$RUNNER_TEMP/check.out"
+          grep -q 'undefined-global' "$RUNNER_TEMP/check.out"
+
+      - name: Paketkan
+        working-directory: src
+        run: |
+          set -euo pipefail
+          NAME="lua-language-server-${TAG}-${TARGET}"
+          rm -rf stage && mkdir stage
+          # Isi sama dengan tarball resmi upstream (tanpa folder induk).
+          cp -r main.lua debugger.lua LICENSE changelog.md locale meta script bin stage/
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          ( cd stage && tar --owner=0 --group=0 --numeric-owner -czf "$GITHUB_WORKSPACE/dist/${NAME}.tar.gz" * )
+          ( cd "$GITHUB_WORKSPACE/dist" && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" && cat "${NAME}.tar.gz.sha256" )
+          echo "ASSET=dist/${NAME}.tar.gz" >> "$GITHUB_ENV"
+          {
+            echo "### lua-language-server ${TAG} (${TARGET})"
+            echo "- Asset: ${NAME}.tar.gz"
+            echo "- Butuh glibc >= ${GLIBC_MAX#GLIBC_}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lua-language-server-${{ env.TAG }}-${{ env.TARGET }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publikasikan ke GitHub Releases
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Build lua-language-server ${TAG} untuk Linux ARMv7 hard-float (armhf), glibc.
+
+          - Sumber: https://github.com/${UPSTREAM}/releases/tag/${TAG}
+          - Kebutuhan minimum: glibc ${GLIBC_MAX#GLIBC_}
+          - Compiler: $(arm-linux-gnueabihf-gcc --version | head -n 1)
+          - Verifikasi: sha256sum -c <file>.sha256
+
+          Pasang:
+
+              mkdir -p ~/lua-language-server
+              tar -xzf <file>.tar.gz -C ~/lua-language-server
+              ~/lua-language-server/bin/lua-language-server --version
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+          else
+            gh release create "$TAG" "$ASSET" "$ASSET.sha256" \
+              --title "lua-language-server ${TAG} (${TARGET})" \
+              --notes-file notes.md
+          fi
